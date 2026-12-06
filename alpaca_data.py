@@ -94,3 +94,23 @@ def get_chain(symbol: str, spot: float, max_days: int = 60, strike_pct: float = 
         raise AlpacaError(f"No option quotes for {symbol}. Check the symbol and your data plan.")
     df["quote_time"] = pd.to_datetime(df["quote_time"], utc=True, errors="coerce")
     return df.sort_values(["expiration", "type", "strike"]).reset_index(drop=True)
+
+
+def get_daily_bars(symbol: str, days: int = 420, feed: str = "iex") -> pd.Series:
+    """Daily closes (split and dividend adjusted) for about `days` calendar days."""
+    start = (date.today() - timedelta(days=days)).isoformat()
+    params = {"timeframe": "1Day", "start": start, "limit": 10000, "adjustment": "all", "feed": feed}
+    rows = []
+    with requests.Session() as s:
+        for _ in range(10):
+            j = _get(f"/v2/stocks/{symbol}/bars", params, s)
+            rows += j.get("bars") or []
+            token = j.get("next_page_token")
+            if not token:
+                break
+            params["page_token"] = token
+    if not rows:
+        raise AlpacaError(f"No daily bars for {symbol}")
+    df = pd.DataFrame(rows)
+    return pd.Series(df["c"].to_numpy(float), index=pd.to_datetime(df["t"]).dt.tz_localize(None).dt.normalize(),
+                     name=symbol)

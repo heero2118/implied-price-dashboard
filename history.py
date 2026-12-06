@@ -28,3 +28,20 @@ def load(path: Path, symbol: str) -> pd.DataFrame:
     df = df[df["symbol"] == symbol]
     df["time"] = pd.to_datetime(df["time"], utc=True, format="ISO8601")
     return df
+
+
+def append_iv30(path: Path, symbol: str, now, iv30: float, spot: float) -> None:
+    if not (iv30 == iv30):  # nan
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame([{"time": pd.Timestamp(now).isoformat(), "symbol": symbol, "iv30": iv30, "spot": spot}]).to_csv(
+        path, mode="a", header=not path.exists(), index=False)
+
+
+def load_iv30(path: Path, symbol: str) -> pd.DataFrame:
+    if not path.exists():
+        return pd.DataFrame(columns=["time", "symbol", "iv30", "spot"])
+    df = pd.read_csv(path)
+    df = df[df["symbol"] == symbol].copy()
+    df["time"] = pd.to_datetime(df["time"], utc=True, format="ISO8601")
+    return df

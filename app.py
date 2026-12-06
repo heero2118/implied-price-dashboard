@@ -15,13 +15,31 @@ import streamlit as st
 import alpaca_data
 import demo_data
 import history
+import signals
 from estimator import NY, analyze_chain, summary_table
 
 HIST = Path(__file__).parent / "data" / "history.csv"
+HIST_IV = Path(__file__).parent / "data" / "iv30.csv"
 
 # Colors (validated reference palette): blue = estimate, orange = market data, gray = reference.
 BLUE, BLUE_DARK, BAND68, BAND95 = "#257de0", "#1757ac", "#84b9f3", "#cce3fd"
-ORANGE, GRAY = "#f47230", "#666666"
+ORANGE, GRAY, AQUA = "#f47230", "#666666", "#00b894"
+# Status colors (always shown with an icon and a word, never color alone)
+TONE = {"bull": ("#0aac23", "▲"), "good": ("#0aac23", "●"), "neutral": ("#666666", "◆"),
+        "warning": ("#fbb315", "▲"), "bear": ("#dc3c3d", "▼"), "critical": ("#dc3c3d", "▲")}
+TILE_CSS = """<style>
+.tile{border-left:10px solid var(--c);background:color-mix(in srgb,var(--c) 12%,transparent);
+      border-radius:8px;padding:14px 18px;margin-bottom:6px}
+.tile .lab{font-size:0.85rem;opacity:.75;margin:0}
+.tile .big{font-size:2.3rem;font-weight:800;line-height:1.15;margin:2px 0}
+.tile .sub{font-size:0.9rem;opacity:.8;margin:0}
+</style>"""
+
+
+def tile(col, label, text, tone, sub=""):
+    c, icon = TONE[tone]
+    col.markdown(f'<div class="tile" style="--c:{c}"><p class="lab">{label}</p>'
+                 f'<p class="big">{icon} {text}</p><p class="sub">{sub}</p></div>', unsafe_allow_html=True)
 LAYOUT = dict(template="plotly_white", height=380, margin=dict(l=10, r=10, t=40, b=10),
               hovermode="x unified", legend=dict(orientation="h", y=1.08, x=0))
 
@@ -65,6 +83,27 @@ def load(symbol, source, feed, max_days, strike_pct, minute_key):
     return chain, spot, now, spot_time
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_context(symbol, source):
+    """Daily closes for the trend, and daily VIX. Either can be None if unavailable."""
+    closes = vix = None
+    try:
+        vix = signals.get_vix()
+    except Exception:
+        pass
+    try:
+        if source.startswith("Demo"):
+            idx = pd.bdate_range(end=pd.Timestamp.today().normalize(), periods=300)
+            rng = np.random.default_rng(1)
+            closes = pd.Series(600 * np.exp(np.cumsum(rng.normal(0.0004, 0.01, len(idx)))), index=idx)
+            closes *= 600 / closes.iloc[-1]
+        else:
+            closes = alpaca_data.get_daily_bars(symbol)
+    except Exception:
+        pass
+    return closes, vix
+
+
 def parse_levels(txt):
     out = []
     for t in txt.replace(";", ",").split(","):
@@ -102,6 +141,39 @@ def body():
     results = [x for x in all_results if x.usable] or all_results
     near = results[0]
     month = next((x for x in results if x.dte >= 25), results[-1])
+
+    # ---- big mood labels
+    closes, vix = load_context(symbol, source)
+    mood = signals.build(results, closes, vix, spot)
+    if save_hist:
+        key = ("iv30", symbol, now.replace(second=0, microsecond=0))
+        if st.session_state.get("last_iv30") != key:
+            history.append_iv30(HIST_IV, symbol, now, mood["iv30"], spot)
+            st.session_state["last_iv30"] = key
+    st.markdown(TILE_CSS, unsafe_allow_html=True)
+    t = st.columns([2, 1.3, 1.3])
+    m_text, m_tone = mood["mood"]
+    tile(t[0], f"{symbol} market mood ({mood['score']:+d} of {mood['n']} signals)", m_text, m_tone,
+         "From price trend, IV term structure and VIX trend. Not a forecast.")
+    if "vol_regime" in mood:
+        v_text, v_tone = mood["vol_regime"]
+        tile(t[1], "Volatility regime (VIX)", v_text, v_tone,
+             f"VIX {mood['vix']:.1f}, higher than {mood['vix_pct']:.0%} of the last year")
+    else:
+        tile(t[1], "Volatility regime (VIX)", "NO DATA", "neutral", "VIX data could not load")
+    iv30 = mood["iv30"]
+    rv = mood.get("rv20", float("nan"))
+    iv_tone = "warning" if iv30 > 1.3 * rv else ("good" if iv30 < rv else "neutral")
+    iv_word = "OPTIONS RICH" if iv_tone == "warning" else ("OPTIONS CHEAP" if iv_tone == "good" else "OPTIONS FAIR")
+    tile(t[2], f"{symbol} 30-day ATM IV", f"{iv30:.1%}", iv_tone,
+         f"{iv_word}: 20-day realized vol {rv:.1%}" if rv == rv else "")
+    with st.expander("Why these labels?"):
+        st.dataframe(pd.DataFrame([{"Signal": s_.name, "Value": s_.value,
+                                    "Vote": {1: "▲ bullish", 0: "◆ neutral", -1: "▼ bearish"}[s_.score],
+                                    "Rule": s_.why} for s_ in mood["signals"]]), hide_index=True, width="stretch")
+        st.caption(f"Bullish needs at least {max(2, -(-mood['n'] // 2))} net bullish votes; bearish the same in reverse. "
+                   f"30-day skew (put IV minus call IV at 1 sd): {mood['skew'] * 100:.1f} vol points.")
+
     c = st.columns(5)
     c[0].metric(f"{symbol} price", f"{spot:,.2f}")
     c[1].metric(f"Expected move, {near.expiry:%b %d} (±{near.straddle / spot:.1%})", f"±{near.straddle:,.2f}")
@@ -139,6 +211,34 @@ def body():
                   annotation_position="top left")
     fig.update_layout(title="Implied price cone by expiry", yaxis_title="Price", **LAYOUT)
     st.plotly_chart(fig, width="stretch")
+
+    # ---- IV trend
+    fiv = go.Figure()
+    if vix is not None:
+        v1 = vix.iloc[-260:]
+        fiv.add_trace(go.Scatter(x=v1.index, y=v1 / 100, mode="lines", line=dict(color=BLUE, width=2), name="VIX (market 30-day IV)",
+                                 hovertemplate="%{x|%b %d %Y}<br>VIX %{y:.1%}<extra></extra>"))
+        fiv.add_trace(go.Scatter(x=v1.index, y=vix.rolling(20).mean().iloc[-260:] / 100, mode="lines",
+                                 line=dict(color=GRAY, width=1.5, dash="dash"), name="VIX 20-day average",
+                                 hovertemplate="20-day avg %{y:.1%}<extra></extra>"))
+    if closes is not None and len(closes) > 25:
+        rv_s = signals.realized_vol(closes).iloc[-260:]
+        fiv.add_trace(go.Scatter(x=rv_s.index, y=rv_s, mode="lines", line=dict(color=AQUA, width=2),
+                                 name=f"{symbol} 20-day realized vol",
+                                 hovertemplate="Realized %{y:.1%}<extra></extra>"))
+    hiv = history.load_iv30(HIST_IV, symbol)
+    xs = list(hiv["time"].dt.tz_convert(NY).dt.tz_localize(None)) if len(hiv) else []
+    ys = list(hiv["iv30"]) if len(hiv) else []
+    if not xs:
+        xs, ys = [pd.Timestamp(now).tz_localize(None)], [mood["iv30"]]
+    fiv.add_trace(go.Scatter(x=xs, y=ys, mode="lines+markers", line=dict(color=ORANGE, width=2),
+                             marker=dict(size=8, color=ORANGE, line=dict(width=2, color="white")),
+                             name=f"{symbol} 30-day ATM IV (this app)",
+                             hovertemplate="%{x|%b %d %H:%M}<br>ATM IV %{y:.1%}<extra></extra>"))
+    fiv.update_layout(title="Implied volatility trend (last year)", yaxis_tickformat=".0%", **LAYOUT)
+    st.plotly_chart(fiv, width="stretch")
+    st.caption("VIX is the market-wide 30-day implied vol for the S&P 500. The orange line is this symbol's "
+               "30-day ATM IV, saved at each refresh. On the free cloud host, saved points reset when the app sleeps.")
 
     # ---- table
     fmt = {"days": "{:.1f}", "forward": "{:,.2f}", "ATM IV": "{:.1%}", "exp. move $": "{:,.2f}", "exp. move %": "{:.2%}",
