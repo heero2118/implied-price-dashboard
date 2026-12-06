@@ -63,6 +63,7 @@ with st.sidebar:
     feed = st.selectbox("Alpaca options feed", ["indicative", "opra"], index=0,
                         help="indicative = free, delayed/modified quotes. opra = paid real-time.")
     max_days = st.slider("Expiries up to (days)", 7, 365, 60)
+    hist_days = st.slider("Price history on cone chart (days)", 0, 365, 90)
     strike_pct = st.slider("Strikes within +/- % of price", 5, 60, 25) / 100
     r = st.number_input("Risk-free rate (%)", 0.0, 10.0, 4.0, 0.1) / 100
     levels_txt = st.text_input("Price levels to check (comma separated)", "")
@@ -187,29 +188,40 @@ def body():
 
     # ---- price cone
     tbl = summary_table(results)
-    x = [r_.expiry for r_ in results]
+    # The cone starts at today's price, so the bands grow out of the price history line.
+    today = pd.Timestamp(now).tz_localize(None).normalize()
+    x = [today] + [r_.expiry for r_ in results]
+    cone = pd.concat([pd.DataFrame([{c_: spot for c_ in ["95% high", "95% low", "68% high", "68% low", "median"]}]),
+                      tbl[["95% high", "95% low", "68% high", "68% low", "median"]]], ignore_index=True)
     skipped = [x_ for x_ in all_results if x_ not in results]
     if skipped:
         st.caption("Left out (noisy quotes): " + ", ".join(f"{x_.expiry:%b %d} ({x_.quality()})" for x_ in skipped))
     fig = go.Figure()
-    fig.add_trace(go.Scatter(x=x, y=tbl["95% high"], mode="lines", line=dict(width=0), showlegend=False, hoverinfo="skip"))
-    fig.add_trace(go.Scatter(x=x, y=tbl["95% low"], mode="lines", fill="tonexty", fillcolor=BAND95, line=dict(width=0),
-                             name="95% range", customdata=tbl["95% high"],
+    fig.add_trace(go.Scatter(x=x, y=cone["95% high"], mode="lines", line=dict(width=0), showlegend=False, hoverinfo="skip"))
+    fig.add_trace(go.Scatter(x=x, y=cone["95% low"], mode="lines", fill="tonexty", fillcolor=BAND95, line=dict(width=0),
+                             name="95% range", customdata=cone["95% high"],
                              hovertemplate="95%%: %{y:.2f} to %{customdata:.2f}<extra></extra>"))
-    fig.add_trace(go.Scatter(x=x, y=tbl["68% high"], mode="lines", line=dict(width=0), showlegend=False, hoverinfo="skip"))
-    fig.add_trace(go.Scatter(x=x, y=tbl["68% low"], mode="lines", fill="tonexty", fillcolor=BAND68, line=dict(width=0),
-                             name="68% range", customdata=tbl["68% high"],
+    fig.add_trace(go.Scatter(x=x, y=cone["68% high"], mode="lines", line=dict(width=0), showlegend=False, hoverinfo="skip"))
+    fig.add_trace(go.Scatter(x=x, y=cone["68% low"], mode="lines", fill="tonexty", fillcolor=BAND68, line=dict(width=0),
+                             name="68% range", customdata=cone["68% high"],
                              hovertemplate="68%%: %{y:.2f} to %{customdata:.2f}<extra></extra>"))
-    fig.add_trace(go.Scatter(x=x, y=tbl["median"], mode="lines", line=dict(color=BLUE_DARK, width=2), name="Median",
+    fig.add_trace(go.Scatter(x=x, y=cone["median"], mode="lines", line=dict(color=BLUE_DARK, width=2), name="Median",
                              hovertemplate="Median %{y:.2f}<extra></extra>"))
     em_hi, em_lo = tbl["forward"] + tbl["exp. move $"], tbl["forward"] - tbl["exp. move $"]
     for y_, nm, show in [(em_hi, "Expected move (straddle)", True), (em_lo, "Expected move low", False)]:
-        fig.add_trace(go.Scatter(x=x, y=y_, mode="markers", marker=dict(color=ORANGE, size=8, symbol="line-ew-open",
+        fig.add_trace(go.Scatter(x=x[1:], y=y_, mode="markers", marker=dict(color=ORANGE, size=8, symbol="line-ew-open",
                                  line=dict(width=2, color=ORANGE)), name=nm, showlegend=show,
                                  hovertemplate=nm + " %{y:.2f}<extra></extra>"))
+    if closes is not None and hist_days > 0:
+        h_ = closes[closes.index >= today - pd.Timedelta(days=hist_days)]
+        h_ = h_[h_.index < today]
+        hx, hy = list(h_.index) + [today], list(h_.to_numpy()) + [spot]
+        fig.add_trace(go.Scatter(x=hx, y=hy, mode="lines", line=dict(color="#191919", width=2), name="Price history",
+                                 hovertemplate="%{x|%b %d %Y}<br>Close %{y:,.2f}<extra></extra>"))
+    fig.add_vline(x=today, line=dict(color=GRAY, width=1, dash="dot"))
     fig.add_hline(y=spot, line=dict(color=GRAY, width=1, dash="dot"), annotation_text=f"Now {spot:,.2f}",
                   annotation_position="top left")
-    fig.update_layout(title="Implied price cone by expiry", yaxis_title="Price", **LAYOUT)
+    fig.update_layout(title="Price history and implied price cone by expiry", yaxis_title="Price", **LAYOUT)
     st.plotly_chart(fig, width="stretch")
 
     # ---- IV trend
