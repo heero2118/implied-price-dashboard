@@ -97,7 +97,9 @@ def body():
             history.append(HIST, symbol, now, results)
             st.session_state["last_saved"] = (symbol, now.replace(second=0, microsecond=0))
 
-    # ---- header row
+    # ---- header row (only expiries whose quotes passed the checks)
+    all_results = results
+    results = [x for x in all_results if x.usable] or all_results
     near = results[0]
     month = next((x for x in results if x.dte >= 25), results[-1])
     c = st.columns(5)
@@ -114,6 +116,9 @@ def body():
     # ---- price cone
     tbl = summary_table(results)
     x = [r_.expiry for r_ in results]
+    skipped = [x_ for x_ in all_results if x_ not in results]
+    if skipped:
+        st.caption("Left out (noisy quotes): " + ", ".join(f"{x_.expiry:%b %d} ({x_.quality()})" for x_ in skipped))
     fig = go.Figure()
     fig.add_trace(go.Scatter(x=x, y=tbl["95% high"], mode="lines", line=dict(width=0), showlegend=False, hoverinfo="skip"))
     fig.add_trace(go.Scatter(x=x, y=tbl["95% low"], mode="lines", fill="tonexty", fillcolor=BAND95, line=dict(width=0),

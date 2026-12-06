@@ -21,12 +21,14 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 from scipy.interpolate import UnivariateSpline
-from scipy.optimize import brentq
-from scipy.stats import norm
+from scipy.optimize import brentq, least_squares
+from scipy.special import ndtr
 
 NY = ZoneInfo("America/New_York")
 YEAR_SECONDS = 365.0 * 24 * 3600
 MIN_T_HOURS = 2.0          # skip expiries closer than this (prices too noisy)
+MIN_MID = 0.05             # option prices below this are mostly tick noise
+MAX_SD = 6.0               # ignore strikes more than this many ATM standard deviations away
 
 
 # ---------------------------------------------------------------- Black-76
@@ -36,7 +38,7 @@ def black76(F, K, T, sigma, is_call):
     sd = np.maximum(sigma * math.sqrt(T), 1e-12)
     d1 = (np.log(F / K) + 0.5 * sd * sd) / sd
     d2 = d1 - sd
-    call = F * norm.cdf(d1) - K * norm.cdf(d2)
+    call = F * ndtr(d1) - K * ndtr(d2)
     return np.where(is_call, call, call - F + K)
 
 
@@ -51,6 +53,25 @@ def implied_vol(price_undisc, F, K, T, is_call):
         return brentq(f, 1e-4, 5.0, xtol=1e-7)
     except ValueError:
         return float("nan")
+
+
+def implied_vol_vec(prices, F, K, T, is_call):
+    """Vectorized Black-76 IV by bisection. Undiscounted prices. nan where no solution."""
+    p = np.asarray(prices, float)
+    K = np.asarray(K, float)
+    c = np.asarray(is_call, bool)
+    intrinsic = np.where(c, np.maximum(F - K, 0), np.maximum(K - F, 0))
+    upper = np.where(c, F, K)
+    ok = (p > intrinsic + 1e-9) & (p < upper)
+    lo = np.full(p.shape, 1e-4)
+    hi = np.full(p.shape, 5.0)
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        val = black76(F, K, T, mid, c)
+        high = val > p
+        hi = np.where(high, mid, hi)
+        lo = np.where(high, lo, mid)
+    return np.where(ok, 0.5 * (lo + hi), np.nan)
 
 
 # ---------------------------------------------------------------- time
@@ -95,6 +116,11 @@ class ExpiryResult:
 
     def prob_between(self, lo: float, hi: float) -> float:
         return max(self.prob_below(hi) - self.prob_below(lo), 0.0)
+
+    @property
+    def usable(self) -> bool:
+        """False when the quotes are too noisy to trust the distribution."""
+        return self.n_quotes >= 6 and self.neg_share <= 0.10 and 0.8 <= self.raw_mass <= 1.2
 
     def quality(self) -> str:
         notes = []
@@ -148,38 +174,62 @@ def _straddle_at(c: pd.DataFrame, F: float) -> float:
 
 
 # ---------------------------------------------------------------- smile
-def _fit_smile(k: np.ndarray, iv: np.ndarray, atm_iv: float, T: float):
-    """Smooth IV(k), k = ln(K/F). Inside the data: smoothing spline.
-    Outside: the edge slope fades out (tanh), so the curve stays smooth and goes flat."""
-    order = np.argsort(k)
-    k, iv = k[order], iv[order]
-    # merge duplicate k (call and put at the same strike are not both used, but be safe)
-    k, idx = np.unique(k, return_index=True)
-    iv = iv[idx]
-    n = len(k)
-    if n >= 5:
-        tol = 0.004  # target RMS fit error, IV points (0.4 vol)
-        spl = UnivariateSpline(k, iv, k=3, s=n * tol * tol)
-        f, df = spl, spl.derivative()
-    else:
-        deg = min(2, n - 1)
-        coef = np.polyfit(k, iv, deg)
-        p = np.poly1d(coef)
-        f, df = p, p.deriv()
-    lo, hi = k[0], k[-1]
-    width = max(0.5 * atm_iv * math.sqrt(T), 0.02)
-    f_lo, f_hi = float(f(lo)), float(f(hi))
-    s_lo, s_hi = float(df(lo)), float(df(hi))
+def _svi_w(params, k):
+    a, b, rho, m, sig = params
+    return a + b * (rho * (k - m) + np.sqrt((k - m) ** 2 + sig ** 2))
+
+
+def _fit_smile(k: np.ndarray, iv: np.ndarray, atm_iv: float, T: float, iv_err: np.ndarray | None = None):
+    """Fit an SVI smile (total variance w = a + b*(rho*(k-m) + sqrt((k-m)^2 + sig^2))).
+    SVI is smooth with straight wings, so the implied density has no wiggles.
+    The fit is robust (soft-L1 loss), so a few stale or bad quotes do not pull it.
+    Each point counts by 1 / its IV error (half the bid-ask spread in IV terms)."""
+    k = np.asarray(k, float)
+    iv = np.asarray(iv, float)
+    err = np.full_like(iv, 0.01) if iv_err is None else np.asarray(iv_err, float)
+    err = np.clip(np.nan_to_num(err, nan=0.05), 0.003, 0.2)
+    w0 = atm_iv ** 2 * T
+    sd = max(atm_iv * math.sqrt(T), 1e-3)
+
+    def resid(p):
+        w = np.maximum(_svi_w(p, k), 1e-10)
+        return (np.sqrt(w / T) - iv) / err
+
+    lo_b = [-w0, 1e-6, -0.999, -2 * sd - 0.05, 1e-4]
+    hi_b = [3 * w0 + 1e-4, 10.0, 0.999, 2 * sd + 0.05, 5 * sd + 0.05]
+    best = None
+    for rho0 in (-0.7, -0.3, 0.0):
+        for sig0 in (0.5 * sd, 2 * sd):
+            b0 = max(w0 / (sig0 * 2), 1e-4)
+            x0 = np.clip([w0 * 0.5, b0, rho0, 0.0, sig0], np.array(lo_b) + 1e-9, np.array(hi_b) - 1e-9)
+            try:
+                r = least_squares(resid, x0, bounds=(lo_b, hi_b), loss="soft_l1", f_scale=1.5, max_nfev=2000)
+            except ValueError:
+                continue
+            if best is None or r.cost < best.cost:
+                best = r
+    if best is None:
+        p = np.poly1d(np.polyfit(k, iv, min(2, len(k) - 1)))
+        return lambda x: np.clip(p(np.asarray(x, float)), 0.01, 3.0)
+    params = best.x
 
     def smile(x):
-        x = np.asarray(x, float)
-        out = np.asarray(f(np.clip(x, lo, hi)), float)
-        left, right = x < lo, x > hi
-        out = np.where(left, f_lo + s_lo * width * np.tanh((x - lo) / width), out)
-        out = np.where(right, f_hi + s_hi * width * np.tanh((x - hi) / width), out)
-        return np.clip(out, 0.01, 3.0)
+        w = np.maximum(_svi_w(params, np.asarray(x, float)), 1e-10)
+        return np.clip(np.sqrt(w / T), 0.01, 3.0)
 
     return smile
+
+
+def _drop_outliers(k, iv, err, atm_iv, T):
+    """Remove IV points far from a heavily smoothed first fit (stale or bad quotes)."""
+    if len(k) < 8:
+        return np.ones(len(k), bool)
+    o = np.argsort(k)
+    rough = UnivariateSpline(k[o], iv[o], k=3, s=len(k) * 0.02 ** 2)
+    resid = iv - rough(k)
+    mad = np.median(np.abs(resid - np.median(resid))) * 1.4826
+    lim = np.maximum(4 * mad, 2.5 * err) + 0.01
+    return np.abs(resid) <= lim
 
 
 # ---------------------------------------------------------------- main
@@ -197,8 +247,16 @@ def analyze_expiry(chain: pd.DataFrame, spot: float, now: datetime, expiry,
 
     # Out-of-the-money options only: puts below F, calls at/above F.
     otm = c[((c["type"] == "P") & (c["strike"] < F)) | ((c["type"] == "C") & (c["strike"] >= F))].copy()
-    otm["iv"] = [implied_vol(m * disc, F, K, T, t == "C")
-                 for m, K, t in zip(otm["mid"], otm["strike"], otm["type"])]
+    # Tiny far-wing prices are mostly tick noise: drop them when enough other quotes exist.
+    if (otm["mid"] >= MIN_MID).sum() >= 8:
+        otm = otm[otm["mid"] >= MIN_MID]
+    Ks, cp = otm["strike"].to_numpy(float), (otm["type"] == "C").to_numpy()
+    otm["iv"] = implied_vol_vec(otm["mid"].to_numpy(float) * disc, F, Ks, T, cp)
+    iv_b = implied_vol_vec(otm["bid"].to_numpy(float) * disc, F, Ks, T, cp)
+    iv_a = implied_vol_vec(otm["ask"].to_numpy(float) * disc, F, Ks, T, cp)
+    iv_b = np.where(np.isfinite(iv_b), iv_b, 0.0)            # bid below intrinsic -> IV 0
+    iv_a = np.where(np.isfinite(iv_a), iv_a, otm["iv"].to_numpy() + 0.1)
+    otm["iv_err"] = np.maximum((iv_a - iv_b) / 2, 0.002)
     otm = otm[np.isfinite(otm["iv"])]
     if len(otm) < 4:
         return None
@@ -209,7 +267,17 @@ def analyze_expiry(chain: pd.DataFrame, spot: float, now: datetime, expiry,
     o = np.argsort(k)
     atm_iv = float(np.interp(0.0, k[o], iv[o]))
 
-    smile = _fit_smile(k, iv, atm_iv, T)
+    # Keep strikes within a sane distance of the money, then drop outliers.
+    keep = np.abs(k) <= max(MAX_SD * atm_iv * math.sqrt(T), 0.03)
+    otm, k, iv = otm[keep], k[keep], iv[keep]
+    keep = _drop_outliers(k, iv, otm["iv_err"].to_numpy(float), atm_iv, T)
+    otm, k, iv = otm[keep], k[keep], iv[keep]
+    if len(otm) < 4:
+        return None
+    o = np.argsort(k)
+    atm_iv = float(np.interp(0.0, k[o], iv[o]))
+
+    smile = _fit_smile(k, iv, atm_iv, T, otm["iv_err"].to_numpy(float))
     sd = atm_iv * math.sqrt(T)
     lo = F * math.exp(-max(7 * sd, 0.05))
     hi = F * math.exp(max(5 * sd, 0.04))
@@ -257,8 +325,13 @@ def analyze_chain(chain: pd.DataFrame, spot: float, now: datetime, r: float = 0.
     """chain: columns expiration, strike, type, bid, ask. Returns results sorted by expiry."""
     out = []
     for exp, g in chain.groupby("expiration"):
+        asof = now
+        if "quote_time" in g and g["quote_time"].notna().any():
+            last = pd.Timestamp(g["quote_time"].max()).to_pydatetime()
+            if last.tzinfo is not None and last < now:
+                asof = last          # price the quotes at the time they were made
         try:
-            res = analyze_expiry(g, spot, now, exp, r, q)
+            res = analyze_expiry(g, spot, asof, exp, r, q)
         except Exception:  # one bad expiry must not stop the dashboard
             res = None
         if res is not None:

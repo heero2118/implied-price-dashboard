@@ -28,7 +28,8 @@ def next_fridays(now: datetime, n: int):
 
 
 def make_chain(now: datetime, spot=600.0, r=0.04, q=0.012, n_exp=8, step=1.0,
-               flat_vol: float | None = None, noise=0.0, seed=0, **smile_kw) -> pd.DataFrame:
+               flat_vol: float | None = None, noise=0.0, seed=0, messy=False, **smile_kw) -> pd.DataFrame:
+    """messy=True imitates a bad free feed: wide spreads, stale far-wing quotes, 1-cent options."""
     rng = np.random.default_rng(seed)
     rows = []
     for exp in next_fridays(now, n_exp):
@@ -45,8 +46,16 @@ def make_chain(now: datetime, spot=600.0, r=0.04, q=0.012, n_exp=8, step=1.0,
                 if noise:
                     px *= 1 + noise * rng.standard_normal()
                 half = max(0.01, 0.02 * px)
+                if messy:
+                    half = max(0.02, rng.uniform(0.03, 0.15) * px)
+                    far = abs(k) > 0.5 * 0.2 * math.sqrt(T) * 3
+                    if far and rng.random() < 0.3:          # stale quote: price from another vol
+                        px = float(black76(F, K, T, iv * rng.uniform(0.6, 1.6), typ == "C")) * disc
+                    if px < 0.03:
+                        px = 0.01 * rng.integers(1, 4)
+                        half = 0.01
                 bid, ask = round(max(px - half, 0), 2), round(px + half, 2)
-                if bid < 0.03:
+                if bid < (0.01 if messy else 0.03):
                     continue
                 rows.append({"expiration": pd.Timestamp(exp), "strike": float(K), "type": typ,
                              "bid": bid, "ask": ask})

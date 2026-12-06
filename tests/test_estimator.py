@@ -69,3 +69,23 @@ def test_noisy_quotes_still_ok():
     for x in res:
         assert 0.10 < x.atm_iv < 0.22
         assert x.stats["p16"] < x.forward < x.stats["p84"]
+
+
+def test_messy_feed_stays_sane():
+    for seed in range(5):
+        res = analyze_chain(make_chain(NOW, messy=True, seed=seed), 600, NOW)
+        assert len(res) == 8
+        for x in res:
+            sd = 0.16 * math.sqrt(x.T) * x.forward
+            assert abs(x.stats["p50"] - x.forward) < 0.5 * sd, (seed, x.expiry, x.stats["p50"])
+            assert 0.25 < x.stats["prob_up"] < 0.75, (seed, x.expiry)
+            assert x.stats["p16"] < x.forward < x.stats["p84"]
+            assert x.usable, (seed, x.expiry, x.quality())
+
+
+def test_asof_uses_quote_time():
+    ch = make_chain(NOW, flat_vol=0.2)
+    ch["quote_time"] = pd.Timestamp(NOW)
+    later = NOW.replace(day=8)
+    res = analyze_chain(ch, 600, later)
+    assert abs(res[0].atm_iv - 0.2) < 0.003
