@@ -1,0 +1,225 @@
+"""Implied price estimator dashboard.  Run:  streamlit run app.py
+Read only. This app never places orders."""
+from __future__ import annotations
+
+import math
+import os
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
+
+import alpaca_data
+import demo_data
+import history
+from estimator import NY, analyze_chain, summary_table
+
+HIST = Path(__file__).parent / "data" / "history.csv"
+
+# Colors (validated reference palette): blue = estimate, orange = market data, gray = reference.
+BLUE, BLUE_DARK, BAND68, BAND95 = "#257de0", "#1757ac", "#84b9f3", "#cce3fd"
+ORANGE, GRAY = "#f47230", "#666666"
+LAYOUT = dict(template="plotly_white", height=380, margin=dict(l=10, r=10, t=40, b=10),
+              hovermode="x unified", legend=dict(orientation="h", y=1.08, x=0))
+
+st.set_page_config(page_title="Implied price estimator", layout="wide")
+
+# On Streamlit Community Cloud, keys come from the app's Secrets. Copy them to env vars.
+try:
+    for _k in ("APCA_API_KEY_ID", "APCA_API_SECRET_KEY"):
+        if not os.environ.get(_k) and _k in st.secrets:
+            os.environ[_k] = str(st.secrets[_k])
+except Exception:  # no secrets file on a local PC
+    pass
+
+# ---------------------------------------------------------------- sidebar
+with st.sidebar:
+    st.header("Settings")
+    symbol = st.text_input("Symbol", "SPY").strip().upper()
+    has_keys = bool(os.environ.get("APCA_API_KEY_ID") and os.environ.get("APCA_API_SECRET_KEY"))
+    source = st.radio("Data source", ["Alpaca", "Demo (synthetic)"], index=0 if has_keys else 1,
+                      help="Demo is selected when no Alpaca keys are found.")
+    feed = st.selectbox("Alpaca options feed", ["indicative", "opra"], index=0,
+                        help="indicative = free, delayed/modified quotes. opra = paid real-time.")
+    max_days = st.slider("Expiries up to (days)", 7, 365, 60)
+    strike_pct = st.slider("Strikes within +/- % of price", 5, 60, 25) / 100
+    r = st.number_input("Risk-free rate (%)", 0.0, 10.0, 4.0, 0.1) / 100
+    levels_txt = st.text_input("Price levels to check (comma separated)", "")
+    auto = st.checkbox("Auto refresh", True)
+    every = st.number_input("Refresh every (seconds)", 15, 3600, 60, 15)
+    save_hist = st.checkbox("Save each refresh to history", True)
+    st.caption("Estimates are risk-neutral: the market's pricing, not real-world odds. No orders are placed.")
+
+
+@st.cache_data(ttl=10, show_spinner=False)
+def load(symbol, source, feed, max_days, strike_pct, minute_key):
+    now = datetime.now(NY)
+    if source.startswith("Demo"):
+        spot = 600 * (1 + 0.002 * math.sin(now.timestamp() / 600))
+        return demo_data.make_chain(now, spot=spot, noise=0.01, seed=int(now.timestamp()) // 60), spot, now, None
+    spot, spot_time = alpaca_data.get_spot(symbol)
+    chain = alpaca_data.get_chain(symbol, spot, max_days, strike_pct, feed, now.date())
+    return chain, spot, now, spot_time
+
+
+def parse_levels(txt):
+    out = []
+    for t in txt.replace(";", ",").split(","):
+        try:
+            out.append(float(t))
+        except ValueError:
+            pass
+    return sorted(out)
+
+
+# ---------------------------------------------------------------- body
+@st.fragment(run_every=(every if auto else None))
+def body():
+    try:
+        chain, spot, now, spot_time = load(symbol, source, feed, max_days, strike_pct,
+                                           int(datetime.now().timestamp() // max(every, 10)))
+    except alpaca_data.AlpacaError as e:
+        st.error(str(e))
+        return
+    except Exception as e:  # network errors etc.
+        st.error(f"Data error: {e}")
+        return
+    results = analyze_chain(chain, spot, now, r)
+    if not results:
+        st.warning("No expiry had enough clean quotes. Widen the strike range or check the market hours.")
+        return
+    if save_hist:
+        last = st.session_state.get("last_saved")
+        if last != (symbol, now.replace(second=0, microsecond=0)):
+            history.append(HIST, symbol, now, results)
+            st.session_state["last_saved"] = (symbol, now.replace(second=0, microsecond=0))
+
+    # ---- header row
+    near = results[0]
+    month = next((x for x in results if x.dte >= 25), results[-1])
+    c = st.columns(5)
+    c[0].metric(f"{symbol} price", f"{spot:,.2f}")
+    c[1].metric(f"Expected move, {near.expiry:%b %d} (±{near.straddle / spot:.1%})", f"±{near.straddle:,.2f}")
+    c[2].metric(f"Expected move, {month.expiry:%b %d} (±{month.straddle / spot:.1%})", f"±{month.straddle:,.2f}")
+    c[3].metric(f"ATM IV, {month.expiry:%b %d}", f"{month.atm_iv:.1%}")
+    c[4].metric("Updated", now.strftime("%H:%M:%S ET"))
+    if "quote_time" in chain and chain["quote_time"].notna().any():
+        age = (pd.Timestamp.now(tz="UTC") - chain["quote_time"].max()).total_seconds() / 60
+        if age > 30:
+            st.info(f"Newest option quote is {age:,.0f} minutes old. The market may be closed.")
+
+    # ---- price cone
+    tbl = summary_table(results)
+    x = [r_.expiry for r_ in results]
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=x, y=tbl["95% high"], mode="lines", line=dict(width=0), showlegend=False, hoverinfo="skip"))
+    fig.add_trace(go.Scatter(x=x, y=tbl["95% low"], mode="lines", fill="tonexty", fillcolor=BAND95, line=dict(width=0),
+                             name="95% range", customdata=tbl["95% high"],
+                             hovertemplate="95%%: %{y:.2f} to %{customdata:.2f}<extra></extra>"))
+    fig.add_trace(go.Scatter(x=x, y=tbl["68% high"], mode="lines", line=dict(width=0), showlegend=False, hoverinfo="skip"))
+    fig.add_trace(go.Scatter(x=x, y=tbl["68% low"], mode="lines", fill="tonexty", fillcolor=BAND68, line=dict(width=0),
+                             name="68% range", customdata=tbl["68% high"],
+                             hovertemplate="68%%: %{y:.2f} to %{customdata:.2f}<extra></extra>"))
+    fig.add_trace(go.Scatter(x=x, y=tbl["median"], mode="lines", line=dict(color=BLUE_DARK, width=2), name="Median",
+                             hovertemplate="Median %{y:.2f}<extra></extra>"))
+    em_hi, em_lo = tbl["forward"] + tbl["exp. move $"], tbl["forward"] - tbl["exp. move $"]
+    for y_, nm, show in [(em_hi, "Expected move (straddle)", True), (em_lo, "Expected move low", False)]:
+        fig.add_trace(go.Scatter(x=x, y=y_, mode="markers", marker=dict(color=ORANGE, size=8, symbol="line-ew-open",
+                                 line=dict(width=2, color=ORANGE)), name=nm, showlegend=show,
+                                 hovertemplate=nm + " %{y:.2f}<extra></extra>"))
+    fig.add_hline(y=spot, line=dict(color=GRAY, width=1, dash="dot"), annotation_text=f"Now {spot:,.2f}",
+                  annotation_position="top left")
+    fig.update_layout(title="Implied price cone by expiry", yaxis_title="Price", **LAYOUT)
+    st.plotly_chart(fig, width="stretch")
+
+    # ---- table
+    fmt = {"days": "{:.1f}", "forward": "{:,.2f}", "ATM IV": "{:.1%}", "exp. move $": "{:,.2f}", "exp. move %": "{:.2%}",
+           "1-sigma $": "{:,.2f}", "68% low": "{:,.2f}", "68% high": "{:,.2f}", "95% low": "{:,.2f}",
+           "95% high": "{:,.2f}", "median": "{:,.2f}", "P(up)": "{:.0%}", "skew": "{:.2f}"}
+    st.dataframe(tbl.style.format(fmt), width="stretch", hide_index=True)
+
+    # ---- one expiry in detail
+    labels = [f"{r_.expiry:%Y-%m-%d} ({r_.dte:.0f} d)" for r_ in results]
+    default = labels.index(next(l for l, r_ in zip(labels, results) if r_ is month))
+    pick = st.selectbox("Expiry to inspect", labels, index=default, key="pick")
+    sel = results[labels.index(pick)]
+    levels = parse_levels(levels_txt)
+
+    left, right = st.columns(2)
+    with left:
+        g, d = sel.grid, sel.density
+        m68 = (g >= sel.stats["p16"]) & (g <= sel.stats["p84"])
+        f2 = go.Figure()
+        f2.add_trace(go.Scatter(x=g[m68], y=d[m68], fill="tozeroy", fillcolor=BAND68, line=dict(width=0),
+                                name="68% range", hoverinfo="skip"))
+        f2.add_trace(go.Scatter(x=g, y=d, line=dict(color=BLUE, width=2), name="Implied density",
+                                customdata=1 - sel.cdf,
+                                hovertemplate="Price %{x:.2f}<br>P(above) %{customdata:.1%}<extra></extra>"))
+        f2.add_vline(x=spot, line=dict(color=GRAY, width=1, dash="dot"), annotation_text="Now")
+        for L in levels:
+            f2.add_vline(x=L, line=dict(color=ORANGE, width=1, dash="dash"), annotation_text=f"{L:g}")
+        lo, hi = sel.quantile(0.002), sel.quantile(0.998)
+        f2.update_layout(title=f"Implied price distribution at {sel.expiry:%b %d}", xaxis_title="Price",
+                         yaxis_title="Density", xaxis_range=[lo, hi], **(LAYOUT | {"hovermode": "closest"}))
+        st.plotly_chart(f2, width="stretch")
+    with right:
+        qd = sel.quotes
+        f3 = go.Figure()
+        for typ, sym, nm in [("P", "circle", "Put IV (market)"), ("C", "diamond", "Call IV (market)")]:
+            s_ = qd[qd["type"] == typ]
+            f3.add_trace(go.Scatter(x=s_["strike"], y=s_["iv"], mode="markers", name=nm,
+                                    marker=dict(color=ORANGE, size=8, symbol=sym, line=dict(width=2, color="white")),
+                                    hovertemplate="K %{x:.2f}<br>IV %{y:.1%}<extra></extra>"))
+        mk = (sel.grid >= qd["strike"].min()) & (sel.grid <= qd["strike"].max())
+        f3.add_trace(go.Scatter(x=sel.grid[mk], y=sel.iv_fit[mk], line=dict(color=BLUE, width=2), name="Fitted smile",
+                                hovertemplate="K %{x:.2f}<br>Fit %{y:.1%}<extra></extra>"))
+        f3.add_vline(x=sel.forward, line=dict(color=GRAY, width=1, dash="dot"), annotation_text="Forward")
+        f3.update_layout(title="Volatility smile", xaxis_title="Strike", yaxis_title="Implied volatility",
+                         yaxis_tickformat=".0%", **(LAYOUT | {"hovermode": "closest"}))
+        st.plotly_chart(f3, width="stretch")
+
+    # ---- probabilities
+    rows = [{"Question": f"Price above {L:,.2f}", "Probability": sel.prob_above(L)} for L in levels]
+    rows += [{"Question": f"Price below {L:,.2f}", "Probability": sel.prob_below(L)} for L in levels]
+    rows += [{"Question": f"Inside expected move {sel.forward - sel.straddle:,.2f} to {sel.forward + sel.straddle:,.2f}",
+              "Probability": sel.prob_between(sel.forward - sel.straddle, sel.forward + sel.straddle)},
+             {"Question": f"Price above today ({spot:,.2f})", "Probability": sel.stats["prob_up"]}]
+    for p in [0.05, 0.10]:
+        rows.append({"Question": f"{p:.0%} chance below {sel.quantile(p):,.2f}", "Probability": p})
+        rows.append({"Question": f"{p:.0%} chance above {sel.quantile(1 - p):,.2f}", "Probability": p})
+    st.subheader(f"Probabilities at {sel.expiry:%b %d} (risk-neutral)")
+    st.dataframe(pd.DataFrame(rows).style.format({"Probability": "{:.1%}"}), hide_index=True,
+                 width="stretch")
+    st.caption(f"Data check for this expiry: {sel.quality()}. Forward {sel.forward:,.2f} ({sel.forward_source}). "
+               f"{sel.n_quotes} out-of-the-money quotes used.")
+
+    # ---- term structure and history
+    a, b = st.columns(2)
+    with a:
+        f4 = go.Figure(go.Scatter(x=tbl["days"], y=tbl["ATM IV"], mode="lines+markers",
+                                  line=dict(color=BLUE, width=2), marker=dict(size=8),
+                                  hovertemplate="%{x:.0f} days<br>ATM IV %{y:.1%}<extra></extra>"))
+        f4.update_layout(title="ATM implied volatility by days to expiry", xaxis_title="Days",
+                         yaxis_tickformat=".1%", **LAYOUT)
+        st.plotly_chart(f4, width="stretch")
+    with b:
+        h = history.load(HIST, symbol)
+        h = h[h["expiry"] == sel.expiry.date().isoformat()]
+        if len(h) >= 2:
+            f5 = go.Figure(go.Scatter(x=h["time"].dt.tz_convert(NY), y=h["exp_move_pct"], mode="lines",
+                                      line=dict(color=BLUE, width=2),
+                                      hovertemplate="%{x|%b %d %H:%M}<br>Expected move ±%{y:.2%}<extra></extra>"))
+            f5.update_layout(title=f"Expected move history, {sel.expiry:%b %d} expiry",
+                             yaxis_tickformat=".2%", **LAYOUT)
+            st.plotly_chart(f5, width="stretch")
+        else:
+            st.info("History chart appears after two saved refreshes for this expiry.")
+
+
+st.title("Implied price estimator")
+st.caption("Market-implied price ranges from option prices. Expected move = at-the-money straddle. "
+           "Ranges come from the risk-neutral distribution (Breeden-Litzenberger).")
+body()
