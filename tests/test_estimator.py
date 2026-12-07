@@ -172,3 +172,24 @@ def test_old_quotes_dropped():
     ch.loc[first, "quote_time"] = pd.Timestamp(NOW) - pd.Timedelta(days=2)     # one expiry not updated
     res = analyze_chain(ch, 600, NOW)
     assert len(res) == 7 and ch["expiration"].min() not in [x.expiry for x in res]
+
+
+def test_bldr_jan15_noisy_smile():
+    """Market IVs read from the live BLDR Jan 15 chart (Dec 4 close). Nine noisy points made the old
+    fit bend hard near 70: 30% negative density and a median near 66 with the forward at 59.48."""
+    T = year_fraction(BLDR_NOW, BLDR_EXP)
+    F = 59.48
+    ivs = {50: .545, 52.5: .532, 55: .515, 57.5: .513, 60: .503, 62.5: .524, 65: .497, 67.5: .507, 70: .539}
+    rows = []
+    for K, iv in ivs.items():
+        for t in "CP":
+            px = float(black76(F, K, T, iv, t == "C")) * math.exp(-0.04 * T)
+            half = max(0.05, 0.06 * px)
+            rows.append({"strike": K, "type": t, "bid": round(px - half, 2), "ask": round(px + half, 2)})
+    x = analyze_expiry(pd.DataFrame(rows), 59.11, BLDR_NOW, BLDR_EXP)
+    sd = F * 0.51 * math.sqrt(T)
+    assert x.neg_share < 0.02, x.quality()
+    assert abs(x.stats["p50"] - F) < 0.1 * sd, x.stats["p50"]
+    band = (x.stats["p84"] - x.stats["p16"]) / (2 * sd)
+    assert 0.8 < band < 1.2, band
+    assert x.usable, x.quality()

@@ -29,7 +29,7 @@ YEAR_SECONDS = 365.0 * 24 * 3600
 MIN_T_HOURS = 2.0          # skip expiries closer than this (prices too noisy)
 MIN_MID = 0.05             # option prices below this are mostly tick noise
 MAX_SD = 6.0               # ignore strikes more than this many ATM standard deviations away
-STALE_HOURS = 6.0          # drop quotes this much older than the newest quote in the chain
+STALE_HOURS = 20.0         # drop quotes this much older than the newest quote (older than the last session)
 # Sanity limits for one expiry (see sanity_notes). Wider than normal market behavior.
 MAX_MEDIAN_SHIFT_SD = 0.5  # |median - forward| in ATM standard deviations
 BAND_RATIO = (0.6, 1.6)    # 68% band width / (2 x 1-sigma move)
@@ -229,6 +229,17 @@ def _fit_smile(k: np.ndarray, iv: np.ndarray, atm_iv: float, T: float, iv_err: n
         return (np.sqrt(w / T) - iv) / err
 
     w_floor = 0.15 * w0
+    kg = np.linspace(-7 * sd - 0.05, 5 * sd + 0.04, 61)   # the price grid used later, in k units
+
+    def durrleman(p):
+        """Durrleman's g(k). The implied density is negative where g < 0 (butterfly arbitrage)."""
+        a, b, rho, m, sig = p
+        x = kg - m
+        rt = np.sqrt(x * x + sig * sig)
+        w = np.maximum(a + b * (rho * x + rt), 1e-10)
+        w1 = b * (rho + x / rt)
+        w2 = b * sig * sig / rt ** 3
+        return (1 - kg * w1 / (2 * w)) ** 2 - w1 * w1 / 4 * (1 / w + 0.25) + w2 / 2
 
     def resid_all(p):
         a, b, rho, m, sig = p
@@ -236,11 +247,14 @@ def _fit_smile(k: np.ndarray, iv: np.ndarray, atm_iv: float, T: float, iv_err: n
         # IV collapse on one side, which piles fake probability at one strike.
         w_min = a + b * sig * math.sqrt(max(1 - rho * rho, 0.0))
         pen = 10.0 * max(w_floor - w_min, 0.0) / max(w0, 1e-12) * math.sqrt(len(k))
-        return np.append(resid(p), pen)
+        # No negative density anywhere on the grid. With few, noisy quotes an unconstrained fit can bend
+        # hard between strikes, which gives a negative dip next to a tall fake spike.
+        g_pen = 20.0 * np.clip(-durrleman(p), 0, None)
+        return np.concatenate([resid(p), [pen], g_pen])
 
     # b <= 1 keeps both wing slopes b*(1 +/- rho) <= 2 (Roger Lee's no-arbitrage bound).
-    # sig >= 0.25 sd keeps the smile round at the bottom: a sharp V gives a fake density spike.
-    lo_b = [-w0, 1e-6, -0.999, -2 * sd - 0.05, 0.05 * sd]
+    # sig >= 0.1 sd keeps the smile round at the bottom: a sharp V gives a fake density spike.
+    lo_b = [-w0, 1e-6, -0.999, -2 * sd - 0.05, 0.1 * sd]
     hi_b = [3 * w0 + 1e-4, 1.0, 0.999, 2 * sd + 0.05, 5 * sd + 0.05]
     best = None
     for rho0 in (-0.7, -0.3, 0.0):

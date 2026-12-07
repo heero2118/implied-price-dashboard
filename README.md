@@ -19,12 +19,13 @@ It is read only. It never places orders.
 
 ## How the math works
 
-1. Clean the quotes. Keep two-sided quotes with a reasonable spread. Drop quotes more than 6 hours older
+1. Clean the quotes. Keep two-sided quotes with a reasonable spread. Drop quotes more than 20 hours older
    than the newest quote.
 2. Find the forward price from put-call parity at the strikes near the money.
    Drop call/put pairs that break put-call parity. A stale quote breaks parity, because the other side moved.
 3. Find the implied volatility (Black-76) of each out-of-the-money put and call.
 4. Drop 1-cent options, far strikes, and outlier quotes. Fit a smooth SVI curve through the volatilities.
+   The fit is not allowed to bend so hard that the distribution goes negative (no butterfly arbitrage).
    The fit is robust, and wide bid-ask quotes count less. SVI has no wiggles, so the distribution stays clean.
 5. Price calls on a fine strike grid from the curve. The second derivative of the call price is the implied distribution.
 6. Read the ranges and probabilities from that distribution.
@@ -56,7 +57,7 @@ A yellow box names it and gives the reason. The table and the expiry detail stil
 1. Install Python 3.10 or later.
 2. Open a terminal in this folder.
 3. Run `pip install -r requirements.txt`.
-4. Run `python -m pytest -q tests`. All 13 tests must pass.
+4. Run `python -m pytest -q tests`. All 14 tests must pass.
 5. Set your Alpaca keys as environment variables, one time:
    `setx APCA_API_KEY_ID "your key id"` and `setx APCA_API_SECRET_KEY "your secret"`.
 6. Close the terminal and open a new one, so that the keys load.
