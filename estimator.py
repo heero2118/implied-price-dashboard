@@ -29,6 +29,11 @@ YEAR_SECONDS = 365.0 * 24 * 3600
 MIN_T_HOURS = 2.0          # skip expiries closer than this (prices too noisy)
 MIN_MID = 0.05             # option prices below this are mostly tick noise
 MAX_SD = 6.0               # ignore strikes more than this many ATM standard deviations away
+STALE_HOURS = 6.0          # drop quotes this much older than the newest quote in the chain
+# Sanity limits for one expiry (see sanity_notes). Wider than normal market behavior.
+MAX_MEDIAN_SHIFT_SD = 0.5  # |median - forward| in ATM standard deviations
+BAND_RATIO = (0.6, 1.6)    # 68% band width / (2 x 1-sigma move)
+MAD_RATIO = (0.75, 1.33)   # mean |S - F| of the distribution / straddle (equal in theory)
 
 
 # ---------------------------------------------------------------- Black-76
@@ -104,6 +109,8 @@ class ExpiryResult:
     raw_mass: float = float("nan")            # integral of density before cleanup (should be ~1)
     neg_share: float = float("nan")           # share of |density| that was negative (arbitrage/noise)
     stats: dict = field(default_factory=dict)
+    n_dropped_parity: int = 0                 # quotes dropped because they broke put-call parity
+    notes: list = field(default_factory=list) # failed sanity checks (empty = all passed)
 
     def quantile(self, p: float) -> float:
         return float(np.interp(p, self.cdf, self.grid))
@@ -120,7 +127,8 @@ class ExpiryResult:
     @property
     def usable(self) -> bool:
         """False when the quotes are too noisy to trust the distribution."""
-        return self.n_quotes >= 6 and self.neg_share <= 0.10 and 0.8 <= self.raw_mass <= 1.2
+        return (self.n_quotes >= 6 and self.neg_share <= 0.10 and 0.8 <= self.raw_mass <= 1.2
+                and not self.notes)
 
     def quality(self) -> str:
         notes = []
@@ -132,6 +140,9 @@ class ExpiryResult:
             notes.append(f"{self.neg_share:.0%} neg. density")
         if self.forward_source != "parity":
             notes.append("forward not from parity")
+        if self.n_dropped_parity:
+            notes.append(f"{self.n_dropped_parity} stale quotes dropped")
+        notes += self.notes
         return "OK" if not notes else "; ".join(notes)
 
 
@@ -159,6 +170,28 @@ def find_forward(c: pd.DataFrame, spot: float, T: float, r: float, q: float = 0.
         if 0.8 * spot < F < 1.2 * spot:
             return F, "parity"
     return spot * math.exp((r - q) * T), "spot*exp(rT)"
+
+
+def parity_filter(c: pd.DataFrame, F: float, T: float, r: float) -> tuple[pd.DataFrame, int]:
+    """Drop call/put pairs that break put-call parity: C - P = exp(-rT) * (F - K).
+    A stale quote (made before the stock moved) breaks parity, because its partner moved and it did not.
+    The tolerance is half the two spreads, plus room for early exercise of American options.
+    Returns the kept quotes and the number of quotes dropped."""
+    calls = c[c["type"] == "C"].set_index("strike")
+    puts = c[c["type"] == "P"].set_index("strike")
+    both = calls.index.intersection(puts.index)
+    if len(both) < 3:
+        return c, 0
+    K = both.to_numpy(float)
+    disc = math.exp(-r * T)
+    gap = (calls.loc[both, "mid"] - puts.loc[both, "mid"]).to_numpy(float) - disc * (F - K)
+    spr = ((calls.loc[both, "ask"] - calls.loc[both, "bid"]) + (puts.loc[both, "ask"] - puts.loc[both, "bid"])).to_numpy(float)
+    tol = 0.5 * spr + K * (1 - disc) + 0.002 * F + 0.02
+    bad = set(K[np.abs(gap) > tol])
+    if not bad or len(bad) > 0.5 * len(both):   # too many: the forward is the problem, not the quotes
+        return c, 0
+    keep = ~c["strike"].isin(bad)
+    return c[keep].reset_index(drop=True), int((~keep).sum())
 
 
 def _straddle_at(c: pd.DataFrame, F: float) -> float:
@@ -195,15 +228,27 @@ def _fit_smile(k: np.ndarray, iv: np.ndarray, atm_iv: float, T: float, iv_err: n
         w = np.maximum(_svi_w(p, k), 1e-10)
         return (np.sqrt(w / T) - iv) / err
 
-    lo_b = [-w0, 1e-6, -0.999, -2 * sd - 0.05, 1e-4]
-    hi_b = [3 * w0 + 1e-4, 10.0, 0.999, 2 * sd + 0.05, 5 * sd + 0.05]
+    w_floor = 0.15 * w0
+
+    def resid_all(p):
+        a, b, rho, m, sig = p
+        # Minimum total variance of SVI is a + b*sig*sqrt(1-rho^2). A low or negative minimum makes the
+        # IV collapse on one side, which piles fake probability at one strike.
+        w_min = a + b * sig * math.sqrt(max(1 - rho * rho, 0.0))
+        pen = 10.0 * max(w_floor - w_min, 0.0) / max(w0, 1e-12) * math.sqrt(len(k))
+        return np.append(resid(p), pen)
+
+    # b <= 1 keeps both wing slopes b*(1 +/- rho) <= 2 (Roger Lee's no-arbitrage bound).
+    # sig >= 0.25 sd keeps the smile round at the bottom: a sharp V gives a fake density spike.
+    lo_b = [-w0, 1e-6, -0.999, -2 * sd - 0.05, 0.05 * sd]
+    hi_b = [3 * w0 + 1e-4, 1.0, 0.999, 2 * sd + 0.05, 5 * sd + 0.05]
     best = None
     for rho0 in (-0.7, -0.3, 0.0):
         for sig0 in (0.5 * sd, 2 * sd):
             b0 = max(w0 / (sig0 * 2), 1e-4)
             x0 = np.clip([w0 * 0.5, b0, rho0, 0.0, sig0], np.array(lo_b) + 1e-9, np.array(hi_b) - 1e-9)
             try:
-                r = least_squares(resid, x0, bounds=(lo_b, hi_b), loss="soft_l1", f_scale=1.5, max_nfev=2000)
+                r = least_squares(resid_all, x0, bounds=(lo_b, hi_b), loss="soft_l1", f_scale=1.5, max_nfev=2000)
             except ValueError:
                 continue
             if best is None or r.cost < best.cost:
@@ -243,6 +288,9 @@ def analyze_expiry(chain: pd.DataFrame, spot: float, now: datetime, expiry,
     if len(c) < 4:
         return None
     F, fsrc = find_forward(c, spot, T, r, q)
+    c, n_drop = parity_filter(c, F, T, r)
+    if n_drop:
+        F, fsrc = find_forward(c, spot, T, r, q)
     disc = math.exp(r * T)
 
     # Out-of-the-money options only: puts below F, calls at/above F.
@@ -306,6 +354,7 @@ def analyze_expiry(chain: pd.DataFrame, spot: float, now: datetime, expiry,
         atm_iv=atm_iv, straddle=straddle, sigma_move=F * sd, n_quotes=len(otm),
         quotes=otm[["strike", "type", "bid", "ask", "mid", "iv"]].reset_index(drop=True),
         grid=grid, density=dens, cdf=cdf, iv_fit=iv_grid, raw_mass=raw_mass, neg_share=neg / absm,
+        n_dropped_parity=n_drop,
     )
     mean = float(np.trapezoid(grid * dens, grid) + left_mass * lo)
     var = float(np.trapezoid((grid - mean) ** 2 * dens, grid))
@@ -316,14 +365,57 @@ def analyze_expiry(chain: pd.DataFrame, spot: float, now: datetime, expiry,
         "p2.5": res.quantile(0.025), "p16": res.quantile(0.16), "p50": res.quantile(0.5),
         "p84": res.quantile(0.84), "p97.5": res.quantile(0.975),
         "prob_up": res.prob_above(spot),
+        # mean |S - F|. In theory this equals the straddle at the forward.
+        "mad": float(np.trapezoid(np.abs(grid - F) * dens, grid) + left_mass * (F - lo)),
     }
+    res.notes = sanity_notes(res)
     return res
+
+
+def sanity_notes(x: ExpiryResult) -> list[str]:
+    """Checks that the distribution agrees with the simple numbers from the same quotes.
+    Returns a list of failed checks. An empty list means the expiry passed."""
+    notes = []
+    s = x.stats
+    sd_px = x.forward * x.atm_iv * math.sqrt(x.T)
+    if sd_px <= 0 or not np.isfinite(s["p50"]):
+        return ["no valid distribution"]
+    shift = (s["p50"] - x.forward) / sd_px
+    if abs(shift) > MAX_MEDIAN_SHIFT_SD:
+        notes.append(f"median {s['p50']:.2f} far from forward {x.forward:.2f}")
+    band = (s["p84"] - s["p16"]) / (2 * sd_px)
+    if not BAND_RATIO[0] <= band <= BAND_RATIO[1]:
+        notes.append(f"68% band {band:.1f}x the ATM IV width")
+    if x.straddle > 0 and np.isfinite(x.straddle):
+        mr = s["mad"] / x.straddle
+        if not MAD_RATIO[0] <= mr <= MAD_RATIO[1]:
+            notes.append(f"spread of prices {mr:.1f}x the straddle")
+    return notes
+
+
+def check_term_structure(results: list[ExpiryResult]) -> None:
+    """A later expiry must have a wider band than an earlier one. Where it does not,
+    flag the later expiry (unless the earlier one already failed its own checks)."""
+    good = [x for x in sorted(results, key=lambda r: r.expiry) if x.usable]
+    widest, widest_x = 0.0, None
+    for x in good:
+        w = x.stats["p84"] - x.stats["p16"]
+        if widest_x is not None and w < 0.95 * widest:
+            x.notes.append(f"68% band narrower than {widest_x.expiry:%b %d}")
+            continue
+        if w > widest:
+            widest, widest_x = w, x
 
 
 def analyze_chain(chain: pd.DataFrame, spot: float, now: datetime, r: float = 0.04,
                   q: float = 0.0) -> list[ExpiryResult]:
     """chain: columns expiration, strike, type, bid, ask. Returns results sorted by expiry."""
     out = []
+    if "quote_time" in chain and chain["quote_time"].notna().any():
+        newest = chain["quote_time"].max()
+        old = chain["quote_time"] < newest - pd.Timedelta(hours=STALE_HOURS)
+        if (~old).sum() >= 8:                 # keep everything if almost all quotes are old
+            chain = chain[~old | chain["quote_time"].isna()]
     for exp, g in chain.groupby("expiration"):
         asof = now
         if "quote_time" in g and g["quote_time"].notna().any():
@@ -336,7 +428,9 @@ def analyze_chain(chain: pd.DataFrame, spot: float, now: datetime, r: float = 0.
             res = None
         if res is not None:
             out.append(res)
-    return sorted(out, key=lambda x: x.expiry)
+    out = sorted(out, key=lambda x: x.expiry)
+    check_term_structure(out)
+    return out
 
 
 def summary_table(results: list[ExpiryResult]) -> pd.DataFrame:

@@ -131,15 +131,17 @@ def body():
     if not results:
         st.warning("No expiry had enough clean quotes. Widen the strike range or check the market hours.")
         return
-    if save_hist:
+    # ---- only expiries whose quotes passed the checks go into the header, cone and history
+    all_results = results
+    results = [x for x in all_results if x.usable]
+    all_bad = not results
+    if all_bad:
+        results = all_results
+    if save_hist and not all_bad:
         last = st.session_state.get("last_saved")
         if last != (symbol, now.replace(second=0, microsecond=0)):
             history.append(HIST, symbol, now, results)
             st.session_state["last_saved"] = (symbol, now.replace(second=0, microsecond=0))
-
-    # ---- header row (only expiries whose quotes passed the checks)
-    all_results = results
-    results = [x for x in all_results if x.usable] or all_results
     near = results[0]
     month = next((x for x in results if x.dte >= 25), results[-1])
 
@@ -193,9 +195,20 @@ def body():
     x = [today] + [r_.expiry for r_ in results]
     cone = pd.concat([pd.DataFrame([{c_: spot for c_ in ["95% high", "95% low", "68% high", "68% low", "median"]}]),
                       tbl[["95% high", "95% low", "68% high", "68% low", "median"]]], ignore_index=True)
+    if all_bad:
+        st.warning("No expiry passed the quote checks, so all expiries are shown. Do not trust these ranges. "
+                   "Reasons: " + "; ".join(f"{x_.expiry:%b %d}: {x_.quality()}" for x_ in all_results))
     skipped = [x_ for x_ in all_results if x_ not in results]
     if skipped:
-        st.caption("Left out (noisy quotes): " + ", ".join(f"{x_.expiry:%b %d} ({x_.quality()})" for x_ in skipped))
+        st.warning("Left out of the cone and the header because the quotes failed the checks (often stale "
+                   "quotes when the market is closed):\n\n"
+                   + "\n".join(f"- {x_.expiry:%b %d}: {x_.quality()}" for x_ in skipped))
+    got = {x_.expiry.normalize() for x_ in all_results}
+    lost = sorted(e for e in pd.to_datetime(chain["expiration"]).unique() if pd.Timestamp(e).normalize() not in got
+                  and pd.Timestamp(e) >= today)
+    if lost:
+        st.caption("No usable quotes (too few, too wide, or older than the rest): "
+                   + ", ".join(f"{pd.Timestamp(e):%b %d}" for e in lost))
     fig = go.Figure()
     fig.add_trace(go.Scatter(x=x, y=cone["95% high"], mode="lines", line=dict(width=0), showlegend=False, hoverinfo="skip"))
     fig.add_trace(go.Scatter(x=x, y=cone["95% low"], mode="lines", fill="tonexty", fillcolor=BAND95, line=dict(width=0),
@@ -256,13 +269,17 @@ def body():
     fmt = {"days": "{:.1f}", "forward": "{:,.2f}", "ATM IV": "{:.1%}", "exp. move $": "{:,.2f}", "exp. move %": "{:.2%}",
            "1-sigma $": "{:,.2f}", "68% low": "{:,.2f}", "68% high": "{:,.2f}", "95% low": "{:,.2f}",
            "95% high": "{:,.2f}", "median": "{:,.2f}", "P(up)": "{:.0%}", "skew": "{:.2f}"}
-    st.dataframe(tbl.style.format(fmt), width="stretch", hide_index=True)
+    st.dataframe(summary_table(all_results).style.format(fmt), width="stretch", hide_index=True)
+    st.caption("The table shows every expiry. Rows whose check is not OK are left out of the cone.")
 
     # ---- one expiry in detail
-    labels = [f"{r_.expiry:%Y-%m-%d} ({r_.dte:.0f} d)" for r_ in results]
-    default = labels.index(next(l for l, r_ in zip(labels, results) if r_ is month))
+    labels = [f"{r_.expiry:%Y-%m-%d} ({r_.dte:.0f} d)" + ("" if r_.usable else " - failed checks")
+              for r_ in all_results]
+    default = next(i for i, r_ in enumerate(all_results) if r_ is month)
     pick = st.selectbox("Expiry to inspect", labels, index=default, key="pick")
-    sel = results[labels.index(pick)]
+    sel = all_results[labels.index(pick)]
+    if not sel.usable:
+        st.warning(f"This expiry failed the quote checks: {sel.quality()}. Do not trust its ranges.")
     levels = parse_levels(levels_txt)
 
     left, right = st.columns(2)

@@ -10,7 +10,8 @@ from scipy.stats import norm
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from alpaca_data import parse_occ  # noqa: E402
 from demo_data import make_chain, true_smile  # noqa: E402
-from estimator import NY, analyze_chain, black76, implied_vol  # noqa: E402
+from estimator import (NY, analyze_chain, analyze_expiry, black76, check_term_structure,  # noqa: E402
+                       implied_vol, sanity_notes, year_fraction)
 
 NOW = datetime(2026, 12, 7, 11, 0, tzinfo=NY)
 
@@ -72,15 +73,21 @@ def test_noisy_quotes_still_ok():
 
 
 def test_messy_feed_stays_sane():
+    flagged = 0
     for seed in range(5):
         res = analyze_chain(make_chain(NOW, messy=True, seed=seed), 600, NOW)
         assert len(res) == 8
         for x in res:
+            if not x.usable:          # a flagged expiry is left out of the dashboard
+                flagged += 1
+                continue
             sd = 0.16 * math.sqrt(x.T) * x.forward
             assert abs(x.stats["p50"] - x.forward) < 0.5 * sd, (seed, x.expiry, x.stats["p50"])
             assert 0.25 < x.stats["prob_up"] < 0.75, (seed, x.expiry)
             assert x.stats["p16"] < x.forward < x.stats["p84"]
-            assert x.usable, (seed, x.expiry, x.quality())
+            band = (x.stats["p84"] - x.stats["p16"]) / (2 * sd)
+            assert 0.75 < band < 1.3, (seed, x.expiry, band)
+    assert flagged <= 3           # most expiries of a messy feed must still pass
 
 
 def test_asof_uses_quote_time():
@@ -89,3 +96,79 @@ def test_asof_uses_quote_time():
     later = NOW.replace(day=8)
     res = analyze_chain(ch, 600, later)
     assert abs(res[0].atm_iv - 0.2) < 0.003
+
+
+# ---------------------------------------------------------------- bad-quote checks
+BLDR_NOW = datetime(2026, 12, 4, 16, 0, tzinfo=NY)
+BLDR_EXP = pd.Timestamp("2027-01-15")
+
+
+def bldr_like(stale_iv=None, stale_from=62.5, spot=59.11):
+    """A volatile stock (ATM IV 50%) with 2.50 strikes. Calls at stale_from and above can be stale:
+    priced from a much lower IV, as if quoted before the stock moved."""
+    T = year_fraction(BLDR_NOW, BLDR_EXP)
+    F = spot * math.exp(0.04 * T)
+    rows = []
+    for K in np.arange(45, 75, 2.5):
+        k = math.log(K / F)
+        iv = 0.50 - 0.25 * k + 0.3 * k * k
+        for t in "CP":
+            v = stale_iv if (stale_iv and t == "C" and K >= stale_from) else iv
+            px = float(black76(F, K, T, v, t == "C")) * math.exp(-0.04 * T)
+            half = max(0.05, 0.08 * px)
+            rows.append({"strike": float(K), "type": t, "bid": round(max(px - half, 0), 2), "ask": round(px + half, 2)})
+    return pd.DataFrame(rows), F
+
+
+def test_stale_cheap_calls_are_dropped():
+    """The BLDR Jan 15 case: stale, too-cheap calls pulled the median up and squeezed the band."""
+    clean, F = bldr_like()
+    good = analyze_expiry(clean, 59.11, BLDR_NOW, BLDR_EXP)
+    for stale_iv, start in [(0.15, 62.5), (0.25, 62.5), (0.25, 65.0)]:
+        ch, _ = bldr_like(stale_iv, start)
+        x = analyze_expiry(ch, 59.11, BLDR_NOW, BLDR_EXP)
+        assert x.n_dropped_parity > 0, (stale_iv, start)
+        sd = F * 0.5 * math.sqrt(x.T)
+        assert abs(x.stats["p50"] - good.stats["p50"]) < 0.1 * sd, (stale_iv, start, x.stats["p50"])
+        assert abs((x.stats["p84"] - x.stats["p16"]) / (good.stats["p84"] - good.stats["p16"]) - 1) < 0.1
+        assert x.usable, x.quality()
+
+
+def test_sanity_flags_shifted_distribution():
+    ch, _ = bldr_like()
+    x = analyze_expiry(ch, 59.11, BLDR_NOW, BLDR_EXP)
+    assert sanity_notes(x) == []
+    # Move the whole distribution up 20%, as in the bad BLDR chart (median about 72 with spot 59).
+    x.grid = x.grid * 1.2
+    for p, key in [(0.16, "p16"), (0.5, "p50"), (0.84, "p84")]:
+        x.stats[key] = x.quantile(p)
+    notes = sanity_notes(x)
+    assert any("median" in n for n in notes)
+
+
+def test_sanity_flags_narrow_band():
+    ch, _ = bldr_like()
+    x = analyze_expiry(ch, 59.11, BLDR_NOW, BLDR_EXP)
+    m = x.stats["p50"]
+    x.stats["p16"], x.stats["p84"] = m - 1.0, m + 1.0      # far narrower than ATM IV says
+    assert any("band" in n for n in sanity_notes(x))
+
+
+def test_later_expiry_with_narrower_band_is_flagged():
+    res = analyze_chain(make_chain(NOW, flat_vol=0.2), 600, NOW)
+    assert all(x.usable for x in res)
+    late = res[3]
+    mid = late.stats["p50"]
+    late.stats["p16"], late.stats["p84"] = mid - 1.0, mid + 1.0
+    check_term_structure(res)
+    assert not late.usable and any("narrower" in n for n in late.notes)
+    assert all(x.usable for i, x in enumerate(res) if i != 3)
+
+
+def test_old_quotes_dropped():
+    ch = make_chain(NOW, flat_vol=0.2)
+    ch["quote_time"] = pd.Timestamp(NOW)
+    first = ch["expiration"] == ch["expiration"].min()
+    ch.loc[first, "quote_time"] = pd.Timestamp(NOW) - pd.Timedelta(days=2)     # one expiry not updated
+    res = analyze_chain(ch, 600, NOW)
+    assert len(res) == 7 and ch["expiration"].min() not in [x.expiry for x in res]
